@@ -1,0 +1,471 @@
+package org.delcom.ifs25024springbootcashflow.framework.view;
+
+import com.vaadin.flow.component.Component;
+import com.vaadin.flow.component.UI;
+import com.vaadin.flow.component.button.Button;
+import com.vaadin.flow.component.button.ButtonVariant;
+import com.vaadin.flow.component.combobox.ComboBox;
+import com.vaadin.flow.component.dialog.Dialog;
+import com.vaadin.flow.component.grid.Grid;
+import com.vaadin.flow.component.html.Div;
+import com.vaadin.flow.component.html.H2;
+import com.vaadin.flow.component.html.Paragraph;
+import com.vaadin.flow.component.html.Span;
+import com.vaadin.flow.component.icon.VaadinIcon;
+import com.vaadin.flow.component.notification.Notification;
+import com.vaadin.flow.component.notification.NotificationVariant;
+import com.vaadin.flow.component.orderedlayout.HorizontalLayout;
+import com.vaadin.flow.component.orderedlayout.VerticalLayout;
+import com.vaadin.flow.component.progressbar.ProgressBar;
+import com.vaadin.flow.component.textfield.NumberField;
+import com.vaadin.flow.component.textfield.TextArea;
+import com.vaadin.flow.component.textfield.TextField;
+import com.vaadin.flow.router.BeforeEnterEvent;
+import com.vaadin.flow.router.BeforeEnterObserver;
+import com.vaadin.flow.router.PageTitle;
+import com.vaadin.flow.router.Route;
+import org.delcom.ifs25024springbootcashflow.adapter.presenter.FinancePresenter;
+import org.delcom.ifs25024springbootcashflow.adapter.storage.FileStorage;
+import org.delcom.ifs25024springbootcashflow.domain.entity.AiGeneratedTransaction;
+import org.delcom.ifs25024springbootcashflow.domain.entity.SortOption;
+import org.delcom.ifs25024springbootcashflow.domain.entity.Transaction;
+import org.delcom.ifs25024springbootcashflow.domain.entity.TransactionType;
+import org.delcom.ifs25024springbootcashflow.domain.entity.TransactionTypeFilter;
+import org.delcom.ifs25024springbootcashflow.domain.entity.User;
+import org.delcom.ifs25024springbootcashflow.domain.exception.AiServiceException;
+import org.delcom.ifs25024springbootcashflow.domain.exception.EntityNotFoundException;
+import org.delcom.ifs25024springbootcashflow.domain.exception.ValidationException;
+import org.delcom.ifs25024springbootcashflow.domain.repository.IUserRepository;
+import org.delcom.ifs25024springbootcashflow.framework.auth.AuthSession;
+import org.delcom.ifs25024springbootcashflow.usecase.FinanceAiUseCase;
+import org.delcom.ifs25024springbootcashflow.usecase.FinanceUseCase;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.concurrent.CompletableFuture;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Optional;
+
+/**
+ * Halaman utama catatan keuangan milik user yang sedang login.
+ * View hanya memanggil use case dan presenter; tidak ada aturan bisnis di sini.
+ */
+@Route(value = "", layout = MainLayout.class)
+@PageTitle("Transaksi | Cashflow")
+public class FinanceView extends VerticalLayout implements BeforeEnterObserver {
+
+    private static final String EMPTY_MESSAGE = "Belum ada transaksi!";
+
+    private final FinanceUseCase useCase;
+    private final FinanceAiUseCase aiUseCase;
+    private final FinancePresenter presenter;
+    private final IUserRepository userRepository;
+    private final FileStorage fileStorage;
+
+    private final Grid<Transaction> grid = new Grid<>(Transaction.class, false);
+    private final TextField searchField = new TextField();
+    private final ComboBox<SortOption> sortBox = new ComboBox<>();
+    private final ComboBox<TransactionTypeFilter> typeBox = new ComboBox<>();
+    private final Paragraph statusLabel = new Paragraph();
+    private final Span emptyState = new Span(EMPTY_MESSAGE);
+    private final Span totalCount = new Span("0");
+    private final Span incomeTotal = new Span();
+    private final Span expenseTotal = new Span();
+    private final Span balanceLabel = new Span();
+
+    /** User yang sedang login; diisi pada {@link #beforeEnter(BeforeEnterEvent)}. */
+    private User currentUser;
+
+    public FinanceView(FinanceUseCase useCase, FinanceAiUseCase aiUseCase, FinancePresenter presenter,
+                       IUserRepository userRepository, FileStorage fileStorage) {
+        this.useCase = useCase;
+        this.aiUseCase = aiUseCase;
+        this.presenter = presenter;
+        this.userRepository = userRepository;
+        this.fileStorage = fileStorage;
+
+        setSizeFull();
+        setPadding(true);
+        setSpacing(true);
+        getElement().setAttribute("role", "main");
+
+        incomeTotal.setId("income-total");
+        expenseTotal.setId("expense-total");
+        balanceLabel.setId("balance");
+
+        configureGrid();
+        configureToolbar();
+
+        GridStyles.apply(grid);
+        grid.setHeight("100%");
+        grid.setMinHeight("320px");
+        add(new H2("Catatan Keuangan"), buildSummaryCards(), buildToolbar(), statusLabel, grid);
+        // Grid mengisi sisa tinggi halaman.
+        setFlexGrow(1, grid);
+    }
+
+    @Override
+    public void beforeEnter(BeforeEnterEvent event) {
+        Optional<User> user = AuthSession.currentUser(userRepository);
+        if (user.isEmpty()) {
+            event.forwardTo(LoginView.class);
+            return;
+        }
+        currentUser = user.get();
+        resetFilters();
+    }
+
+    // ---------------------------------------------------------------- ringkasan
+
+    private Div buildSummaryCards() {
+        Div summary = new Div(
+                createSummaryCard("Total Transaksi", totalCount, "total"),
+                createSummaryCard("Total Pemasukan", incomeTotal, "income"),
+                createSummaryCard("Total Pengeluaran", expenseTotal, "expense"),
+                createSummaryCard("Saldo", balanceLabel, "balance")
+        );
+        summary.addClassName("summary-cards");
+        return summary;
+    }
+
+    private Div createSummaryCard(String label, Span value, String kind) {
+        Span caption = new Span(label);
+        caption.addClassName("summary-caption");
+        value.addClassName("summary-value");
+
+        Div card = new Div(caption, value);
+        card.addClassNames("summary-card", "summary-" + kind);
+        return card;
+    }
+
+    private void updateSummary() {
+        int userId = currentUser.getId();
+        totalCount.setText(String.valueOf(useCase.getTransactions(userId).size()));
+        incomeTotal.setText(presenter.formatMoney(useCase.getTotalIncome(userId)));
+        expenseTotal.setText(presenter.formatMoney(useCase.getTotalExpense(userId)));
+        balanceLabel.setText(presenter.formatMoney(useCase.getBalance(userId)));
+    }
+
+    // --------------------------------------------------------------------- grid
+
+    private void configureGrid() {
+        grid.addColumn(Transaction::getId)
+                .setHeader("ID")
+                .setKey("id")
+                .setAutoWidth(true)
+                .setFlexGrow(0)
+                .setSortable(true)
+                .setComparator(Comparator.comparingInt(Transaction::getId));
+
+        grid.addColumn(Transaction::getDescription)
+                .setHeader("Keterangan")
+                .setKey("description")
+                .setFlexGrow(1)
+                .setSortable(true)
+                .setComparator(Comparator.comparing(Transaction::getDescription, String.CASE_INSENSITIVE_ORDER));
+
+        grid.addColumn(transaction -> presenter.formatMoney(transaction.getAmount()))
+                .setHeader("Jumlah")
+                .setKey("amount")
+                .setAutoWidth(true)
+                .setSortable(true)
+                .setComparator(Comparator.comparingLong(Transaction::getAmount));
+
+        grid.addColumn(transaction -> presenter.formatType(transaction.getType()))
+                .setHeader("Tipe")
+                .setKey("type")
+                .setAutoWidth(true)
+                .setSortable(true)
+                .setComparator(Comparator.comparing(Transaction::getType));
+
+        grid.addComponentColumn(this::createProof)
+                .setHeader("Bukti")
+                .setKey("proof")
+                .setAutoWidth(true)
+                .setFlexGrow(0)
+                .setSortable(false);
+
+        grid.addColumn(presenter::formatCreatedAt)
+                .setHeader("Waktu")
+                .setKey("createdAt")
+                .setAutoWidth(true)
+                .setSortable(true)
+                .setComparator(Comparator.comparing(Transaction::getCreatedAt));
+
+        grid.addComponentColumn(this::createActionButtons)
+                .setHeader("Tindakan")
+                .setKey("actions")
+                .setAutoWidth(true)
+                .setFlexGrow(0)
+                .setSortable(false);
+
+        grid.setEmptyStateComponent(emptyState);
+    }
+
+    private Component createProof(Transaction transaction) {
+        String url = presenter.uploadUrl(transaction.getProofPath());
+        return url == null ? new Span("-") : ImagePreviewDialog.thumbnail(url, "Bukti Transaksi");
+    }
+
+    private HorizontalLayout createActionButtons(Transaction transaction) {
+        Button deleteButton = new Button("Hapus", VaadinIcon.TRASH.create(), event -> openDeleteDialog(transaction));
+        deleteButton.addThemeVariants(ButtonVariant.LUMO_ERROR, ButtonVariant.LUMO_TERTIARY_INLINE);
+        return new HorizontalLayout(deleteButton);
+    }
+
+    // ------------------------------------------------------------------ toolbar
+
+    private void configureToolbar() {
+        searchField.setLabel("Keterangan");
+        searchField.setPlaceholder("Cari keterangan...");
+        searchField.setPrefixComponent(VaadinIcon.SEARCH.create());
+        searchField.setClearButtonVisible(true);
+
+        typeBox.setLabel("Tipe");
+        typeBox.setItems(TransactionTypeFilter.values());
+        typeBox.setItemLabelGenerator(presenter::formatTypeFilter);
+        typeBox.setValue(TransactionTypeFilter.ALL);
+        typeBox.setAllowCustomValue(false);
+
+        sortBox.setLabel("Urutkan");
+        sortBox.setItems(SortOption.values());
+        sortBox.setItemLabelGenerator(presenter::formatSortOption);
+        sortBox.setValue(SortOption.NEWEST_FIRST);
+        sortBox.setAllowCustomValue(false);
+
+        // Listener dipasang setelah nilai awal agar tidak memicu muat data sebelum user login.
+        typeBox.addValueChangeListener(event -> reload());
+        sortBox.addValueChangeListener(event -> reload());
+    }
+
+    private HorizontalLayout buildToolbar() {
+        Button searchButton = new Button("Cari", VaadinIcon.SEARCH.create(), event -> reload());
+        Button refreshButton = new Button("Muat Ulang", VaadinIcon.REFRESH.create(), event -> resetFilters());
+
+        Button aiButton = new Button("Generate AI", VaadinIcon.MAGIC.create(), event -> openGenerateAiDialog());
+        aiButton.addThemeVariants(ButtonVariant.LUMO_CONTRAST, ButtonVariant.LUMO_PRIMARY);
+
+        Button incomeButton = new Button("Tambah Pemasukan", VaadinIcon.ARROW_DOWN.create(),
+                event -> openAddDialog(TransactionType.INCOME));
+        incomeButton.addThemeVariants(ButtonVariant.LUMO_SUCCESS, ButtonVariant.LUMO_PRIMARY);
+
+        Button expenseButton = new Button("Tambah Pengeluaran", VaadinIcon.ARROW_UP.create(),
+                event -> openAddDialog(TransactionType.EXPENSE));
+        expenseButton.addThemeVariants(ButtonVariant.LUMO_ERROR, ButtonVariant.LUMO_PRIMARY);
+
+        HorizontalLayout toolbar = new HorizontalLayout(
+                searchField, searchButton, typeBox, sortBox, refreshButton, aiButton, incomeButton, expenseButton);
+        toolbar.setWidthFull();
+        toolbar.addClassName("toolbar");
+        toolbar.getStyle().set("flex-wrap", "wrap");
+        toolbar.setDefaultVerticalComponentAlignment(Alignment.END);
+        return toolbar;
+    }
+
+    // ------------------------------------------------------------------- dialog
+
+    private void openAddDialog(TransactionType type) {
+        TextField descriptionField = new TextField("Keterangan");
+        descriptionField.setWidthFull();
+
+        NumberField amountField = new NumberField("Jumlah (Rp)");
+        amountField.setWidthFull();
+        amountField.setStep(1);
+        amountField.setMin(1);
+
+        UploadField proofUpload = new UploadField("Bukti transaksi (opsional, gambar maks. 2 MB)");
+        ProgressBar progress = new ProgressBar();
+        progress.setIndeterminate(true);
+        progress.setVisible(false);
+
+        Dialog dialog = new Dialog();
+        Button saveButton = new Button("Simpan", VaadinIcon.CHECK.create());
+        saveButton.addThemeVariants(ButtonVariant.LUMO_PRIMARY);
+        saveButton.addClickListener(event -> {
+            progress.setVisible(true);
+            saveButton.setEnabled(false);
+            try {
+                long amount = amountField.getValue() == null ? 0L : Math.round(amountField.getValue());
+                // Validasi dulu agar file bukti tidak tersimpan bila input salah.
+                useCase.validateInput(descriptionField.getValue(), amount);
+                String proofPath = proofUpload.storeIn(fileStorage);
+                Transaction created = type == TransactionType.INCOME
+                        ? useCase.addIncome(currentUser.getId(), descriptionField.getValue(), amount, proofPath)
+                        : useCase.addExpense(currentUser.getId(), descriptionField.getValue(), amount, proofPath);
+                showSuccess(presenter.showAddSuccess(created));
+                dialog.close();
+                reload();
+            } catch (ValidationException ex) {
+                showError(presenter.showValidationError(ex.getMessage()));
+            } catch (IOException ex) {
+                showError(presenter.showValidationError("Gagal menyimpan bukti: " + ex.getMessage()));
+            } finally {
+                progress.setVisible(false);
+                saveButton.setEnabled(true);
+            }
+        });
+
+        Button cancelButton = new Button("Batal", VaadinIcon.CLOSE.create(), event -> dialog.close());
+        buildDialog(dialog, type == TransactionType.INCOME ? "Tambah Pemasukan" : "Tambah Pengeluaran",
+                new VerticalLayout(descriptionField, amountField, proofUpload, progress), cancelButton, saveButton);
+        dialog.open();
+    }
+
+    private void openDeleteDialog(Transaction transaction) {
+        Paragraph message = new Paragraph("Yakin ingin menghapus transaksi \"" + transaction.getDescription()
+                + "\" (ID " + transaction.getId() + ")?");
+
+        Dialog dialog = new Dialog();
+        Button confirmButton = new Button("Hapus", VaadinIcon.TRASH.create(), event -> {
+            deleteTransaction(transaction);
+            dialog.close();
+        });
+        confirmButton.addThemeVariants(ButtonVariant.LUMO_PRIMARY, ButtonVariant.LUMO_ERROR);
+
+        Button cancelButton = new Button("Batal", VaadinIcon.CLOSE.create(), event -> dialog.close());
+        buildDialog(dialog, "Menghapus Transaksi", message, cancelButton, confirmButton);
+        dialog.open();
+    }
+
+    /** Merakit dialog: judul di header (berwarna), isi, lalu tombol di footer sebelah kanan. */
+    private void buildDialog(Dialog dialog, String title, Component body, Button... footerButtons) {
+        dialog.setHeaderTitle(title);
+        dialog.setWidth("480px");
+        dialog.setMaxWidth("95vw");
+        dialog.setResizable(false);
+        dialog.add(body);
+        dialog.getFooter().add(footerButtons);
+    }
+
+    // --------------------------------------------------------------------- aksi
+
+    private void deleteTransaction(Transaction transaction) {
+        try {
+            useCase.removeTransaction(currentUser.getId(), transaction.getId());
+            showSuccess(presenter.showRemoveSuccess());
+            reload();
+        } catch (EntityNotFoundException ex) {
+            showError(presenter.showRemoveFailed(ex.getId()));
+        }
+    }
+
+    /** Memuat ulang grid sesuai kata kunci, filter tipe, dan urutan yang sedang dipilih. */
+    private void reload() {
+        if (currentUser == null) {
+            return;
+        }
+        String keyword = searchField.getValue().trim();
+        List<Transaction> transactions = useCase.listTransactions(
+                currentUser.getId(), keyword, typeBox.getValue(), sortBox.getValue());
+        grid.setItems(transactions);
+        updateSummary();
+
+        String title = keyword.isEmpty() ? "Daftar Transaksi" : "Hasil Pencarian: \"" + keyword + "\"";
+        statusLabel.setText(transactions.isEmpty() ? title + " — " + EMPTY_MESSAGE : title);
+    }
+
+    /** Mengembalikan pencarian, filter, dan urutan ke bawaan (terbaru lebih dulu). */
+    private void resetFilters() {
+        searchField.clear();
+        typeBox.setValue(TransactionTypeFilter.ALL);
+        sortBox.setValue(SortOption.NEWEST_FIRST);
+        reload();
+    }
+
+    // ---------------------------------------------------------------- generate AI
+
+    private void openGenerateAiDialog() {
+        TextArea promptField = new TextArea("Deskripsikan transaksi Anda");
+        promptField.setWidthFull();
+        promptField.setMinHeight("120px");
+        promptField.setPlaceholder("Contoh: Hari ini terima gaji 5 juta, beli makan siang 25 ribu dan bayar parkir 5 ribu");
+
+        ProgressBar progress = new ProgressBar();
+        progress.setIndeterminate(true);
+        progress.setVisible(false);
+
+        List<AiGeneratedTransaction> generated = new ArrayList<>();
+        Grid<AiGeneratedTransaction> preview = new Grid<>(AiGeneratedTransaction.class, false);
+        preview.addColumn(AiGeneratedTransaction::description).setHeader("Keterangan").setFlexGrow(1);
+        preview.addColumn(item -> presenter.formatMoney(item.amount())).setHeader("Jumlah").setAutoWidth(true);
+        preview.addColumn(item -> presenter.formatType(item.type())).setHeader("Tipe").setAutoWidth(true);
+        preview.setHeight("220px");
+        preview.setVisible(false);
+
+        Dialog dialog = new Dialog();
+        Button generateButton = new Button("Generate", VaadinIcon.MAGIC.create());
+        generateButton.addThemeVariants(ButtonVariant.LUMO_PRIMARY);
+        Button saveButton = new Button("Tambahkan ke Catatan", VaadinIcon.CHECK.create());
+        saveButton.addThemeVariants(ButtonVariant.LUMO_SUCCESS, ButtonVariant.LUMO_PRIMARY);
+        saveButton.setEnabled(false);
+
+        generateButton.addClickListener(event ->
+                runGenerate(promptField.getValue(), generateButton, saveButton, progress, preview, generated));
+        saveButton.addClickListener(event -> {
+            try {
+                int count = aiUseCase.saveGenerated(currentUser.getId(), generated).size();
+                showSuccess(count + " transaksi dari AI berhasil ditambahkan.");
+                dialog.close();
+                resetFilters();
+            } catch (ValidationException ex) {
+                showError(presenter.showValidationError(ex.getMessage()));
+            }
+        });
+
+        Button cancelButton = new Button("Batal", VaadinIcon.CLOSE.create(), event -> dialog.close());
+        buildDialog(dialog, "Generate Transaksi dengan AI",
+                new VerticalLayout(promptField, progress, preview), cancelButton, generateButton, saveButton);
+        dialog.setWidth("640px");
+        dialog.open();
+    }
+
+    /**
+     * Memanggil AI di thread terpisah agar UI tidak terblokir dan ProgressBar tampil;
+     * hasilnya dikembalikan ke UI lewat {@link UI#access}, dengan polling selama menunggu.
+     */
+    private void runGenerate(String prompt, Button generateButton, Button saveButton, ProgressBar progress,
+                             Grid<AiGeneratedTransaction> preview, List<AiGeneratedTransaction> generated) {
+        UI ui = UI.getCurrent();
+        progress.setVisible(true);
+        generateButton.setEnabled(false);
+        saveButton.setEnabled(false);
+        ui.setPollInterval(500);
+
+        CompletableFuture.runAsync(() -> {
+            List<AiGeneratedTransaction> items = null;
+            String error = null;
+            try {
+                items = aiUseCase.generate(prompt);
+            } catch (ValidationException | AiServiceException ex) {
+                error = ex.getMessage();
+            }
+            List<AiGeneratedTransaction> result = items;
+            String message = error;
+            ui.access(() -> {
+                ui.setPollInterval(-1);
+                progress.setVisible(false);
+                generateButton.setEnabled(true);
+                if (result == null) {
+                    showError("Gagal membuat transaksi: " + message);
+                    return;
+                }
+                generated.clear();
+                generated.addAll(result);
+                preview.setItems(generated);
+                preview.setVisible(true);
+                saveButton.setEnabled(true);
+            });
+        });
+    }
+
+    private void showSuccess(String message) {
+        Notification.show(message, 3000, Notification.Position.BOTTOM_START)
+                .addThemeVariants(NotificationVariant.LUMO_SUCCESS);
+    }
+
+    private void showError(String message) {
+        Notification.show(message, 4000, Notification.Position.BOTTOM_START)
+                .addThemeVariants(NotificationVariant.LUMO_ERROR);
+    }
+}
