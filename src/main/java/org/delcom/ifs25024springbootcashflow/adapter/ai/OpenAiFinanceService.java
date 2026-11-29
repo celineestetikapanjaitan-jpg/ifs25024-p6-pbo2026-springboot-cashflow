@@ -64,10 +64,10 @@ public class OpenAiFinanceService implements IFinanceAiService {
         HttpResponse<String> response;
         try {
             response = client.send(request, HttpResponse.BodyHandlers.ofString());
-        } catch (IOException | InterruptedException ex) {
-            if (ex instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
-            }
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new AiServiceException("Permintaan ke layanan AI dibatalkan", ex);
+        } catch (IOException ex) {
             throw new AiServiceException("Tidak dapat menghubungi layanan AI", ex);
         }
         if (response.statusCode() / 100 != 2) {

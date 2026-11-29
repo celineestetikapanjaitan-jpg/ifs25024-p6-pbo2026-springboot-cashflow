@@ -18,7 +18,15 @@ class UploadField extends Div {
 
     private static final long MAX_FILE_SIZE = 2L * 1024 * 1024;
 
-    private record PendingFile(String fileName, byte[] data) {
+    /** File yang menunggu disimpan; kelas biasa (bukan record) karena menyimpan array byte. */
+    private static final class PendingFile {
+        private final String fileName;
+        private final byte[] data;
+
+        private PendingFile(String fileName, byte[] data) {
+            this.fileName = fileName;
+            this.data = data;
+        }
     }
 
     private final AtomicReference<PendingFile> pending = new AtomicReference<>();
@@ -39,6 +47,6 @@ class UploadField extends Div {
         if (file == null) {
             return null;
         }
-        return storage.save(file.fileName(), new ByteArrayInputStream(file.data()));
+        return storage.save(file.fileName, new ByteArrayInputStream(file.data));
     }
 }
