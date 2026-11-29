@@ -165,7 +165,8 @@ class OpenAiFinanceServiceTest {
 
         Thread.currentThread().interrupt();
         try {
-            assertThrows(AiServiceException.class, () -> service.generateTransactions("x"));
+            AiServiceException ex = assertThrows(AiServiceException.class, () -> service.generateTransactions("x"));
+            assertEquals("Permintaan ke layanan AI dibatalkan", ex.getMessage());
             assertTrue(Thread.currentThread().isInterrupted());
         } finally {
             Thread.interrupted(); // bersihkan flag agar tes lain tidak terganggu
